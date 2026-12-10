@@ -17,6 +17,8 @@ namespace ImeIndicator
         private const int IMC_GETCONVERSIONMODE = 0x0001;
         private const int IMC_GETOPENSTATUS = 0x0005;
         private const int IME_CMODE_NATIVE = 0x0001;
+        private const uint SMTO_ABORTIFHUNG = 0x0002;
+        private const uint ImeQueryTimeoutMs = 100;
 
         private static readonly LowLevelKeyboardProc Proc = HookCallback;
         private static IntPtr _hookId = IntPtr.Zero;
@@ -24,7 +26,6 @@ namespace ImeIndicator
         private static FileSystemWatcher? _watcher;
         private static OverlayForm? _form;
         private static NotifyIcon? _tray;
-        private static bool? _lastKoreanState = null;
 
         [STAThread]
         private static void Main()
@@ -69,8 +70,8 @@ namespace ImeIndicator
         private static void SetupTray()
         {
             var menu = new ContextMenuStrip();
-            menu.Items.Add("테스트: 한글", null, (_, _) => { _lastKoreanState = true; _form?.ShowStatus("한글", Color.FromArgb(56, 160, 255)); });
-            menu.Items.Add("테스트: ENG", null, (_, _) => { _lastKoreanState = false; _form?.ShowStatus("ENG", Color.FromArgb(255, 165, 50)); });
+            menu.Items.Add("테스트: 한글", null, (_, _) => _form?.ShowStatus("한글", Color.FromArgb(56, 160, 255)));
+            menu.Items.Add("테스트: ENG", null, (_, _) => _form?.ShowStatus("ENG", Color.FromArgb(255, 165, 50)));
             menu.Items.Add("테스트: CAPS ON", null, (_, _) => _form?.ShowStatus("CAPS ON", Color.FromArgb(80, 210, 140)));
             menu.Items.Add("테스트: 한자", null, (_, _) => _form?.ShowStatus("한자", Color.FromArgb(185, 120, 255)));
             menu.Items.Add(new ToolStripSeparator());
@@ -132,25 +133,9 @@ namespace ImeIndicator
                 int vk = Marshal.ReadInt32(lParam);
                 if (vk == VK_HANGUL)
                 {
-                    Delay(60, () =>
-                    {
-                        bool? queried = TryGetKoreanImeActive();
-                        bool kr;
-                        if (queried.HasValue)
-                        {
-                            // 외부 프로세스 IME 조회가 이전과 동일하면 실제 전환 반영으로 반전 보정
-                            kr = (_lastKoreanState.HasValue && _lastKoreanState.Value == queried.Value)
-                                ? !queried.Value
-                                : queried.Value;
-                        }
-                        else
-                        {
-                            kr = !(_lastKoreanState ?? false);
-                        }
-
-                        _lastKoreanState = kr;
-                        _form?.ShowStatus(kr ? "한글" : "ENG", kr ? Color.FromArgb(56, 160, 255) : Color.FromArgb(255, 165, 50));
-                    });
+                    // 전환이 늦게 반영되는 앱이 있어 한 번 더 읽음
+                    Delay(60, ShowCurrentImeState);
+                    Delay(200, ShowCurrentImeState);
                 }
                 else if (vk == VK_CAPITAL)
                 {
@@ -175,30 +160,43 @@ namespace ImeIndicator
             t.Start();
         }
 
-        private static bool? TryGetKoreanImeActive()
+        // 기억하거나 추측하지 않고 지금 읽은 값만 표시. 조회가 안 되면 표시하지 않음
+        private static void ShowCurrentImeState()
         {
-            try
-            {
-                IntPtr fg = GetForegroundWindow();
-                if (fg == IntPtr.Zero) return null;
+            bool? kr = TryGetKoreanImeActive(GetForegroundImeWindow());
+            if (kr == null) return;
+            _form?.ShowStatus(kr.Value ? "한글" : "ENG", kr.Value ? Color.FromArgb(56, 160, 255) : Color.FromArgb(255, 165, 50));
+        }
 
-                uint tid = GetWindowThreadProcessId(fg, IntPtr.Zero);
-                var info = new GUITHREADINFO { cbSize = Marshal.SizeOf<GUITHREADINFO>() };
-                IntPtr target = (GetGUIThreadInfo(tid, ref info) && info.hwndFocus != IntPtr.Zero) ? info.hwndFocus : fg;
+        private static IntPtr GetForegroundImeWindow()
+        {
+            IntPtr fg = GetForegroundWindow();
+            if (fg == IntPtr.Zero) return IntPtr.Zero;
 
-                IntPtr ime = ImmGetDefaultIMEWnd(target);
-                if (ime == IntPtr.Zero) return null;
+            uint tid = GetWindowThreadProcessId(fg, IntPtr.Zero);
+            var info = new GUITHREADINFO { cbSize = Marshal.SizeOf<GUITHREADINFO>() };
+            IntPtr target = (GetGUIThreadInfo(tid, ref info) && info.hwndFocus != IntPtr.Zero) ? info.hwndFocus : fg;
+            return ImmGetDefaultIMEWnd(target);
+        }
 
-                IntPtr openStatus = SendMessage(ime, WM_IME_CONTROL, (IntPtr)IMC_GETOPENSTATUS, IntPtr.Zero);
-                if (openStatus == IntPtr.Zero) return false;
+        // 조회에 실패하면 null
+        private static bool? TryGetKoreanImeActive(IntPtr ime)
+        {
+            if (ime == IntPtr.Zero) return null;
 
-                IntPtr convMode = SendMessage(ime, WM_IME_CONTROL, (IntPtr)IMC_GETCONVERSIONMODE, IntPtr.Zero);
-                return (convMode.ToInt64() & IME_CMODE_NATIVE) != 0;
-            }
-            catch
-            {
-                return null;
-            }
+            IntPtr? openStatus = QueryIme(ime, IMC_GETOPENSTATUS);
+            if (openStatus == null) return null;
+            if (openStatus == IntPtr.Zero) return false;
+
+            IntPtr? convMode = QueryIme(ime, IMC_GETCONVERSIONMODE);
+            if (convMode == null) return null;
+            return (convMode.Value.ToInt64() & IME_CMODE_NATIVE) != 0;
+        }
+
+        private static IntPtr? QueryIme(IntPtr ime, int command)
+        {
+            IntPtr sent = SendMessageTimeout(ime, WM_IME_CONTROL, (IntPtr)command, IntPtr.Zero, SMTO_ABORTIFHUNG, ImeQueryTimeoutMs, out IntPtr result);
+            return sent == IntPtr.Zero ? null : result;
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -213,6 +211,6 @@ namespace ImeIndicator
         [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, IntPtr lpdwProcessId);
         [DllImport("user32.dll")] private static extern bool GetGUIThreadInfo(uint idThread, ref GUITHREADINFO lpgui);
         [DllImport("imm32.dll")] private static extern IntPtr ImmGetDefaultIMEWnd(IntPtr hWnd);
-        [DllImport("user32.dll", CharSet = CharSet.Auto)] private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+        [DllImport("user32.dll", CharSet = CharSet.Auto)] private static extern IntPtr SendMessageTimeout(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam, uint flags, uint timeout, out IntPtr result);
     }
 }
