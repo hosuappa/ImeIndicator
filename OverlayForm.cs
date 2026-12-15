@@ -26,6 +26,12 @@ namespace ImeIndicator
         [DllImport("gdi32.dll")] private static extern IntPtr SelectObject(IntPtr hdc, IntPtr h);
         [DllImport("gdi32.dll")] private static extern bool DeleteObject(IntPtr h);
         [DllImport("gdi32.dll")] private static extern bool DeleteDC(IntPtr hdc);
+        [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint flags);
+
+        private static readonly IntPtr HWND_TOPMOST = new(-1);
+        private const uint SWP_NOSIZE = 0x0001;
+        private const uint SWP_NOMOVE = 0x0002;
+        private const uint SWP_NOACTIVATE = 0x0010;
 
         public OverlayForm(AppSettings settings)
         {
@@ -75,6 +81,8 @@ namespace ImeIndicator
             _alpha = 255;
             Render();
             if (!Visible) Show();
+            // 나중에 뜬 다른 맨 위 창에 가려지지 않게 표시할 때마다 다시 올림
+            SetWindowPos(Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             _holdTimer.Start();
         }
 
