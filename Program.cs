@@ -44,8 +44,16 @@ namespace ImeIndicator
             SetupTray();
             _hookId = SetHook(Proc);
 
+            // Windows가 시간 초과 등으로 훅을 조용히 해제할 수 있어 주기적으로, 그리고 절전 복귀·잠금 해제 때 다시 건다
+            var rehookTimer = new System.Windows.Forms.Timer { Interval = 30_000 };
+            rehookTimer.Tick += (_, _) => Rehook();
+            rehookTimer.Start();
+            Microsoft.Win32.SystemEvents.PowerModeChanged += (_, e) => { if (e.Mode == Microsoft.Win32.PowerModes.Resume) Rehook(); };
+            Microsoft.Win32.SystemEvents.SessionSwitch += (_, e) => { if (e.Reason == Microsoft.Win32.SessionSwitchReason.SessionUnlock) Rehook(); };
+
             Application.Run();
 
+            rehookTimer.Dispose();
             UnhookWindowsHookEx(_hookId);
             _watcher?.Dispose();
             _tray?.Dispose();
@@ -122,6 +130,16 @@ namespace ImeIndicator
         {
             using var p = Process.GetCurrentProcess();
             return SetWindowsHookEx(WH_KEYBOARD_LL, proc, GetModuleHandle(p.MainModule?.ModuleName ?? ""), 0);
+        }
+
+        private static void Rehook()
+        {
+            // 새 훅을 먼저 건 뒤 이전 훅을 해제해 빈틈을 없앰
+            IntPtr fresh = SetHook(Proc);
+            if (fresh == IntPtr.Zero) return;
+            IntPtr old = _hookId;
+            _hookId = fresh;
+            if (old != IntPtr.Zero) UnhookWindowsHookEx(old);
         }
 
         private delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
