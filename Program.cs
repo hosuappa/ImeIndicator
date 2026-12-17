@@ -22,6 +22,10 @@ namespace ImeIndicator
 
         private static readonly LowLevelKeyboardProc Proc = HookCallback;
         private static IntPtr _hookId = IntPtr.Zero;
+        private static long _lastHookTick;
+        private static long _lastHangulTick;
+        private static string _lastSrc = "";
+        private static bool _hangulWasDown;
         private static AppSettings? _settings;
         private static FileSystemWatcher? _watcher;
         private static OverlayForm? _form;
@@ -43,11 +47,15 @@ namespace ImeIndicator
             SetupWatcher();
             SetupTray();
             _hookId = SetHook(Proc);
+            try { File.AppendAllText(Path.Combine(AppContext.BaseDirectory, "ime-debug.log"), $"{DateTime.Now:HH:mm:ss.fff} START hook={(_hookId == IntPtr.Zero ? "FAILED" : "ok")} uptime={TimeSpan.FromMilliseconds(Environment.TickCount64):hh\\:mm\\:ss}\n"); } catch { }
 
             // Windows가 시간 초과 등으로 훅을 조용히 해제할 수 있어 주기적으로, 그리고 절전 복귀·잠금 해제 때 다시 건다
             var rehookTimer = new System.Windows.Forms.Timer { Interval = 30_000 };
             rehookTimer.Tick += (_, _) => Rehook();
             rehookTimer.Start();
+            var pollTimer = new System.Windows.Forms.Timer { Interval = 30 };
+            pollTimer.Tick += (_, _) => PollHangul();
+            pollTimer.Start();
             Microsoft.Win32.SystemEvents.PowerModeChanged += (_, e) => { if (e.Mode == Microsoft.Win32.PowerModes.Resume) Rehook(); };
             Microsoft.Win32.SystemEvents.SessionSwitch += (_, e) => { if (e.Reason == Microsoft.Win32.SessionSwitchReason.SessionUnlock) Rehook(); };
 
@@ -136,7 +144,7 @@ namespace ImeIndicator
         {
             // 새 훅을 먼저 건 뒤 이전 훅을 해제해 빈틈을 없앰
             IntPtr fresh = SetHook(Proc);
-            if (fresh == IntPtr.Zero) return;
+            if (fresh == IntPtr.Zero) { try { File.AppendAllText(Path.Combine(AppContext.BaseDirectory, "ime-debug.log"), $"{DateTime.Now:HH:mm:ss.fff} REHOOK FAILED err={Marshal.GetLastWin32Error()}\n"); } catch { } return; }
             IntPtr old = _hookId;
             _hookId = fresh;
             if (old != IntPtr.Zero) UnhookWindowsHookEx(old);
@@ -146,15 +154,11 @@ namespace ImeIndicator
 
         private static IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
         {
+            _lastHookTick = Environment.TickCount64;
             if (nCode >= 0 && (wParam == (IntPtr)WM_KEYDOWN || wParam == (IntPtr)WM_SYSKEYDOWN))
             {
                 int vk = Marshal.ReadInt32(lParam);
-                if (vk == VK_HANGUL)
-                {
-                    // 전환이 늦게 반영되는 앱이 있어 한 번 더 읽음
-                    Delay(60, ShowCurrentImeState);
-                    Delay(200, ShowCurrentImeState);
-                }
+                if (vk == VK_HANGUL) OnHangulKey("hook");
                 else if (vk == VK_CAPITAL)
                 {
                     Delay(25, () =>
@@ -171,6 +175,26 @@ namespace ImeIndicator
             return CallNextHookEx(_hookId, nCode, wParam, lParam);
         }
 
+        private static void OnHangulKey(string src)
+        {
+            // 훅과 폴링이 같은 키 입력을 중복 처리하지 않도록 거름
+            long now = Environment.TickCount64;
+            if (now - _lastHangulTick < 150) return;
+            _lastHangulTick = now;
+            _lastSrc = src;
+            // 전환이 늦게 반영되는 앱이 있어 한 번 더 읽음
+            Delay(60, ShowCurrentImeState);
+            Delay(200, ShowCurrentImeState);
+        }
+
+        // 훅이 조용히 사라져도 동작하도록, 키 상태를 직접 읽는 보조 감지
+        private static void PollHangul()
+        {
+            bool down = (GetAsyncKeyState(VK_HANGUL) & 0x8000) != 0;
+            if (down && !_hangulWasDown) OnHangulKey("poll");
+            _hangulWasDown = down;
+        }
+
         private static void Delay(int ms, Action act)
         {
             var t = new System.Windows.Forms.Timer { Interval = ms };
@@ -181,9 +205,32 @@ namespace ImeIndicator
         // 기억하거나 추측하지 않고 지금 읽은 값만 표시. 조회가 안 되면 표시하지 않음
         private static void ShowCurrentImeState()
         {
-            bool? kr = TryGetKoreanImeActive(GetForegroundImeWindow());
+            IntPtr ime = GetForegroundImeWindow();
+            bool? kr = TryGetKoreanImeActive(ime);
+            LogDiag(ime, kr);
             if (kr == null) return;
             _form?.ShowStatus(kr.Value ? "한글" : "ENG", kr.Value ? Color.FromArgb(56, 160, 255) : Color.FromArgb(255, 165, 50));
+        }
+
+        // 진단용: 한/영 키를 누를 때마다 조회 결과를 기록 (ime-debug.log, 1MB 넘으면 초기화)
+        private static void LogDiag(IntPtr ime, bool? kr)
+        {
+            try
+            {
+                string path = Path.Combine(AppContext.BaseDirectory, "ime-debug.log");
+                if (File.Exists(path) && new FileInfo(path).Length > 1_000_000) File.Delete(path);
+                IntPtr fg = GetForegroundWindow();
+                GetWindowThreadProcessId(fg, out uint pid);
+                string proc = "?";
+                try { proc = Process.GetProcessById((int)pid).ProcessName; } catch { }
+                var cls = new System.Text.StringBuilder(128);
+                GetClassName(fg, cls, cls.Capacity);
+                IntPtr? open = ime == IntPtr.Zero ? null : QueryIme(ime, IMC_GETOPENSTATUS);
+                int err1 = Marshal.GetLastWin32Error();
+                IntPtr? conv = ime == IntPtr.Zero ? null : QueryIme(ime, IMC_GETCONVERSIONMODE);
+                File.AppendAllText(path, $"{DateTime.Now:HH:mm:ss.fff} proc={proc} cls={cls} ime=0x{ime.ToInt64():X} open={open?.ToString() ?? "null"} conv={conv?.ToString() ?? "null"} err={err1} src={_lastSrc} result={(kr == null ? "null" : kr.Value ? "KR" : "ENG")} hookAge={(Environment.TickCount64 - _lastHookTick)}ms\n");
+            }
+            catch { }
         }
 
         private static IntPtr GetForegroundImeWindow()
@@ -225,8 +272,11 @@ namespace ImeIndicator
         [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)] private static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
         [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)] private static extern IntPtr GetModuleHandle(string lpModuleName);
         [DllImport("user32.dll")] private static extern short GetKeyState(int nVirtKey);
+        [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int vKey);
         [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, IntPtr lpdwProcessId);
+        [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr hWnd, System.Text.StringBuilder lpClassName, int nMaxCount);
         [DllImport("user32.dll")] private static extern bool GetGUIThreadInfo(uint idThread, ref GUITHREADINFO lpgui);
         [DllImport("imm32.dll")] private static extern IntPtr ImmGetDefaultIMEWnd(IntPtr hWnd);
         [DllImport("user32.dll", CharSet = CharSet.Auto)] private static extern IntPtr SendMessageTimeout(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam, uint flags, uint timeout, out IntPtr result);
