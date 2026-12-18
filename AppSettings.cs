@@ -10,8 +10,8 @@ namespace ImeIndicator
     {
         // 배경만 적용 (1 = 불투명, 0 = 완전 투명). 글자는 항상 선명
         public double BackgroundOpacity { get; set; } = 0.75;
-        public int BoxWidth { get; set; } = 220;
-        public int BoxHeight { get; set; } = 96;
+        public int BoxWidth { get; set; } = 440;
+        public int BoxHeight { get; set; } = 192;
         public IndicatorPositionMode PositionMode { get; set; } = IndicatorPositionMode.Center;
         public int CustomX { get; set; } = 0;
         public int CustomY { get; set; } = 0;

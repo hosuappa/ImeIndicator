@@ -84,6 +84,7 @@ namespace ImeIndicator
             // 나중에 뜬 다른 맨 위 창에 가려지지 않게 표시할 때마다 다시 올림
             SetWindowPos(Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             _holdTimer.Start();
+            try { File.AppendAllText(Path.Combine(AppContext.BaseDirectory, "ime-debug.log"), $"{DateTime.Now:HH:mm:ss.fff} SHOW '{text}' at={Location.X},{Location.Y} visible={Visible}\n"); } catch { }
         }
 
         private Point CalculateTargetLocation()
@@ -91,7 +92,8 @@ namespace ImeIndicator
             if (_settings.PositionMode == IndicatorPositionMode.Custom)
                 return new Point(_settings.CustomX, _settings.CustomY);
 
-            var bounds = Screen.FromPoint(Cursor.Position).WorkingArea;
+            // 커서·포커스와 무관하게 항상 메인 모니터 기준 (멀티 모니터에서 위치가 바뀌지 않도록)
+            var bounds = (Screen.PrimaryScreen ?? Screen.AllScreens[0]).WorkingArea;
             int x = bounds.Left + (bounds.Width - Width) / 2;
             int y = _settings.PositionMode switch
             {
