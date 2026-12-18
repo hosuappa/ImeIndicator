@@ -90,6 +90,30 @@ namespace ImeIndicator
             menu.Items.Add("테스트: CAPS ON", null, (_, _) => _form?.ShowStatus("CAPS ON", Color.FromArgb(80, 210, 140)));
             menu.Items.Add("테스트: 한자", null, (_, _) => _form?.ShowStatus("한자", Color.FromArgb(185, 120, 255)));
             menu.Items.Add(new ToolStripSeparator());
+            var position = new ToolStripMenuItem("표시 위치");
+            foreach (var (label, mode, offset) in new[]
+            {
+                ("정중앙", IndicatorPositionMode.Center, 0),
+                ("살짝 위", IndicatorPositionMode.Center, 15),
+                ("더 위", IndicatorPositionMode.Center, 30),
+                ("화면 상단", IndicatorPositionMode.TopCenter, 0),
+                ("화면 하단", IndicatorPositionMode.BottomCenter, 0),
+            })
+            {
+                var item = new ToolStripMenuItem(label) { Tag = (mode, offset) };
+                item.Click += (_, _) => SetPosition(mode, offset);
+                position.DropDownItems.Add(item);
+            }
+            position.DropDownOpening += (_, _) =>
+            {
+                foreach (ToolStripMenuItem item in position.DropDownItems)
+                {
+                    var (mode, offset) = ((IndicatorPositionMode, int))item.Tag!;
+                    item.Checked = _settings != null && _settings.PositionMode == mode
+                        && (mode != IndicatorPositionMode.Center || _settings.VerticalOffsetPercent == offset);
+                }
+            };
+            menu.Items.Add(position);
             menu.Items.Add("배경색 선택...", null, (_, _) => PickBackgroundColor());
             var transparency = new ToolStripMenuItem("배경 불투명도");
             foreach (int percent in new[] { 25, 50, 75, 100 })
@@ -119,6 +143,16 @@ namespace ImeIndicator
             if (dlg.ShowDialog() != DialogResult.OK) return;
 
             _settings.BackgroundColor = $"#{dlg.Color.R:X2}{dlg.Color.G:X2}{dlg.Color.B:X2}";
+            _settings.Save();
+            _form?.ApplySettings(_settings);
+            _form?.ShowStatus("한글", Color.FromArgb(56, 160, 255));
+        }
+
+        private static void SetPosition(IndicatorPositionMode mode, int offsetPercent)
+        {
+            if (_settings == null) return;
+            _settings.PositionMode = mode;
+            if (mode == IndicatorPositionMode.Center) _settings.VerticalOffsetPercent = offsetPercent;
             _settings.Save();
             _form?.ApplySettings(_settings);
             _form?.ShowStatus("한글", Color.FromArgb(56, 160, 255));

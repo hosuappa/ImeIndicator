@@ -113,7 +113,7 @@ namespace ImeIndicator
             {
                 IndicatorPositionMode.TopCenter => bounds.Top + 40,
                 IndicatorPositionMode.BottomCenter => bounds.Bottom - Height - 60,
-                _ => bounds.Top + (bounds.Height - Height) / 2 - (int)(bounds.Height * 0.15) // 정중앙보다 살짝 위
+                _ => bounds.Top + (bounds.Height - Height) / 2 - bounds.Height * _settings.VerticalOffsetPercent / 100
             };
             return new Point(x, y);
         }
