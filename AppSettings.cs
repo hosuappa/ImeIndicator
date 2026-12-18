@@ -13,6 +13,8 @@ namespace ImeIndicator
         public int BoxWidth { get; set; } = 440;
         public int BoxHeight { get; set; } = 192;
         public IndicatorPositionMode PositionMode { get; set; } = IndicatorPositionMode.Center;
+        // Center 모드에서 화면 높이의 몇 %만큼 위로 올릴지 (음수면 아래로)
+        public int VerticalOffsetPercent { get; set; } = 15;
         public int CustomX { get; set; } = 0;
         public int CustomY { get; set; } = 0;
         public int HoldDurationMs { get; set; } = 700;
@@ -65,6 +67,7 @@ namespace ImeIndicator
             BackgroundOpacity = Math.Clamp(BackgroundOpacity, 0.0, 1.0);
             BoxWidth = Math.Clamp(BoxWidth, 100, 1000);
             BoxHeight = Math.Clamp(BoxHeight, 50, 600);
+            VerticalOffsetPercent = Math.Clamp(VerticalOffsetPercent, -45, 45);
             HoldDurationMs = Math.Clamp(HoldDurationMs, 100, 10000);
         }
     }

@@ -40,6 +40,7 @@ namespace ImeIndicator
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
 
+            DisableThrottling();
             _settings = AppSettings.LoadOrCreateDefault();
             _form = new OverlayForm(_settings);
             _ = _form.Handle;
@@ -53,9 +54,7 @@ namespace ImeIndicator
             var rehookTimer = new System.Windows.Forms.Timer { Interval = 30_000 };
             rehookTimer.Tick += (_, _) => Rehook();
             rehookTimer.Start();
-            var pollTimer = new System.Windows.Forms.Timer { Interval = 30 };
-            pollTimer.Tick += (_, _) => PollHangul();
-            pollTimer.Start();
+            StartBackgroundThreads();
             Microsoft.Win32.SystemEvents.PowerModeChanged += (_, e) => { if (e.Mode == Microsoft.Win32.PowerModes.Resume) Rehook(); };
             Microsoft.Win32.SystemEvents.SessionSwitch += (_, e) => { if (e.Reason == Microsoft.Win32.SessionSwitchReason.SessionUnlock) Rehook(); };
 
@@ -91,6 +90,30 @@ namespace ImeIndicator
             menu.Items.Add("테스트: CAPS ON", null, (_, _) => _form?.ShowStatus("CAPS ON", Color.FromArgb(80, 210, 140)));
             menu.Items.Add("테스트: 한자", null, (_, _) => _form?.ShowStatus("한자", Color.FromArgb(185, 120, 255)));
             menu.Items.Add(new ToolStripSeparator());
+            var position = new ToolStripMenuItem("표시 위치");
+            foreach (var (label, mode, offset) in new[]
+            {
+                ("정중앙", IndicatorPositionMode.Center, 0),
+                ("살짝 위", IndicatorPositionMode.Center, 15),
+                ("더 위", IndicatorPositionMode.Center, 30),
+                ("화면 상단", IndicatorPositionMode.TopCenter, 0),
+                ("화면 하단", IndicatorPositionMode.BottomCenter, 0),
+            })
+            {
+                var item = new ToolStripMenuItem(label) { Tag = (mode, offset) };
+                item.Click += (_, _) => SetPosition(mode, offset);
+                position.DropDownItems.Add(item);
+            }
+            position.DropDownOpening += (_, _) =>
+            {
+                foreach (ToolStripMenuItem item in position.DropDownItems)
+                {
+                    var (mode, offset) = ((IndicatorPositionMode, int))item.Tag!;
+                    item.Checked = _settings != null && _settings.PositionMode == mode
+                        && (mode != IndicatorPositionMode.Center || _settings.VerticalOffsetPercent == offset);
+                }
+            };
+            menu.Items.Add(position);
             menu.Items.Add("배경색 선택...", null, (_, _) => PickBackgroundColor());
             var transparency = new ToolStripMenuItem("배경 불투명도");
             foreach (int percent in new[] { 25, 50, 75, 100 })
@@ -120,6 +143,16 @@ namespace ImeIndicator
             if (dlg.ShowDialog() != DialogResult.OK) return;
 
             _settings.BackgroundColor = $"#{dlg.Color.R:X2}{dlg.Color.G:X2}{dlg.Color.B:X2}";
+            _settings.Save();
+            _form?.ApplySettings(_settings);
+            _form?.ShowStatus("한글", Color.FromArgb(56, 160, 255));
+        }
+
+        private static void SetPosition(IndicatorPositionMode mode, int offsetPercent)
+        {
+            if (_settings == null) return;
+            _settings.PositionMode = mode;
+            if (mode == IndicatorPositionMode.Center) _settings.VerticalOffsetPercent = offsetPercent;
             _settings.Save();
             _form?.ApplySettings(_settings);
             _form?.ShowStatus("한글", Color.FromArgb(56, 160, 255));
@@ -179,8 +212,9 @@ namespace ImeIndicator
         {
             // 훅과 폴링이 같은 키 입력을 중복 처리하지 않도록 거름
             long now = Environment.TickCount64;
-            if (now - _lastHangulTick < 150) return;
+            if (now - _lastHangulTick < 150) { Log($"KEY dup src={src}"); return; }
             _lastHangulTick = now;
+            Log($"KEY src={src} hookAge={now - _lastHookTick}ms");
             _lastSrc = src;
             // 전환이 늦게 반영되는 앱이 있어 한 번 더 읽음
             Delay(60, ShowCurrentImeState);
@@ -188,11 +222,58 @@ namespace ImeIndicator
         }
 
         // 훅이 조용히 사라져도 동작하도록, 키 상태를 직접 읽는 보조 감지
-        private static void PollHangul()
+        private static void DisableThrottling()
         {
-            bool down = (GetAsyncKeyState(VK_HANGUL) & 0x8000) != 0;
-            if (down && !_hangulWasDown) OnHangulKey("poll");
-            _hangulWasDown = down;
+            try
+            {
+                // Windows 11 효율 모드(EcoQoS)/타이머 억제 해제: 창 없는 트레이 앱은 부팅 직후 억제되어 키 감지가 멈출 수 있음
+                var st = new PROCESS_POWER_THROTTLING_STATE { Version = 1, ControlMask = 1 | 4, StateMask = 0 };
+                bool ok = SetProcessInformation(Process.GetCurrentProcess().Handle, 4, ref st, Marshal.SizeOf<PROCESS_POWER_THROTTLING_STATE>());
+                SetPriorityClass(Process.GetCurrentProcess().Handle, 0x00008000); // ABOVE_NORMAL
+                Log($"throttling off ok={ok}");
+            }
+            catch (Exception e) { Log("throttling off failed: " + e.Message); }
+        }
+
+        private static void StartBackgroundThreads()
+        {
+            // 키 상태 폴링: UI 스레드와 무관하게 돌고, 감지되면 UI 스레드로 넘김
+            new Thread(() =>
+            {
+                while (true)
+                {
+                    try
+                    {
+                        bool down = (GetAsyncKeyState(VK_HANGUL) & 0x8000) != 0;
+                        if (down && !_hangulWasDown) { try { _form?.BeginInvoke(() => OnHangulKey("poll")); } catch { } }
+                        _hangulWasDown = down;
+                    }
+                    catch { }
+                    Thread.Sleep(15);
+                }
+            }) { IsBackground = true, Priority = ThreadPriority.AboveNormal, Name = "HangulPoll" }.Start();
+
+            // UI 스레드가 멈추면 기록 (원인 추적용)
+            new Thread(() =>
+            {
+                while (true)
+                {
+                    Thread.Sleep(5000);
+                    long sent = Environment.TickCount64; long done = 0;
+                    try { _form?.BeginInvoke(() => done = Environment.TickCount64); } catch { }
+                    Thread.Sleep(2000);
+                    if (done == 0) Log($"UI THREAD STALLED >2s (hookAge={Environment.TickCount64 - _lastHookTick}ms)");
+                }
+            }) { IsBackground = true, Name = "UiWatchdog" }.Start();
+        }
+
+        [StructLayout(LayoutKind.Sequential)] private struct PROCESS_POWER_THROTTLING_STATE { public uint Version, ControlMask, StateMask; }
+        [DllImport("kernel32.dll", SetLastError = true)] private static extern bool SetProcessInformation(IntPtr hProcess, int infoClass, ref PROCESS_POWER_THROTTLING_STATE info, int size);
+        [DllImport("kernel32.dll")] private static extern bool SetPriorityClass(IntPtr hProcess, uint cls);
+
+        internal static void Log(string msg)
+        {
+            try { File.AppendAllText(Path.Combine(AppContext.BaseDirectory, "ime-debug.log"), $"{DateTime.Now:HH:mm:ss.fff} {msg}\n"); } catch { }
         }
 
         private static void Delay(int ms, Action act)
@@ -208,7 +289,7 @@ namespace ImeIndicator
             IntPtr ime = GetForegroundImeWindow();
             bool? kr = TryGetKoreanImeActive(ime);
             LogDiag(ime, kr);
-            if (kr == null) return;
+            if (kr == null) { Log("IME query null -> nothing shown"); return; }
             _form?.ShowStatus(kr.Value ? "한글" : "ENG", kr.Value ? Color.FromArgb(56, 160, 255) : Color.FromArgb(255, 165, 50));
         }
 

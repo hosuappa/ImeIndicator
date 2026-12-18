@@ -19,7 +19,9 @@ namespace ImeIndicator
         [StructLayout(LayoutKind.Sequential, Pack = 1)]
         private struct BLENDFUNCTION { public byte BlendOp, BlendFlags, SourceConstantAlpha, AlphaFormat; }
 
-        [DllImport("user32.dll")] private static extern bool UpdateLayeredWindow(IntPtr hwnd, IntPtr hdcDst, ref Point pptDst, ref Size psize, IntPtr hdcSrc, ref Point pptSrc, int crKey, ref BLENDFUNCTION pblend, int dwFlags);
+        [DllImport("user32.dll", SetLastError = true)] private static extern bool UpdateLayeredWindow(IntPtr hwnd, IntPtr hdcDst, ref Point pptDst, ref Size psize, IntPtr hdcSrc, ref Point pptSrc, int crKey, ref BLENDFUNCTION pblend, int dwFlags);
+        [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+        [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hWnd);
         [DllImport("user32.dll")] private static extern IntPtr GetDC(IntPtr hWnd);
         [DllImport("user32.dll")] private static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
         [DllImport("gdi32.dll")] private static extern IntPtr CreateCompatibleDC(IntPtr hdc);
@@ -71,6 +73,17 @@ namespace ImeIndicator
 
         protected override bool ShowWithoutActivation => true;
 
+        // WinForms가 숨은 소유자 창을 붙이면 소유자가 맨 위 창이 아닐 때 TOPMOST가 무시되어 다른 창 뒤에 가려짐 → 소유자 해제
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            SetWindowLongPtr(Handle, -8, IntPtr.Zero);
+        }
+
+        [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")] private static extern IntPtr SetWindowLongPtr(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
+        [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
+        [DllImport("user32.dll")] private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+
         public void ShowStatus(string text, Color accentColor)
         {
             _holdTimer.Stop();
@@ -81,10 +94,11 @@ namespace ImeIndicator
             _alpha = 255;
             Render();
             if (!Visible) Show();
+            ShowWindow(Handle, 4); // SW_SHOWNOACTIVATE: Visible 값과 실제 상태가 어긋나도 확실히 표시
             // 나중에 뜬 다른 맨 위 창에 가려지지 않게 표시할 때마다 다시 올림
             SetWindowPos(Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             _holdTimer.Start();
-            try { File.AppendAllText(Path.Combine(AppContext.BaseDirectory, "ime-debug.log"), $"{DateTime.Now:HH:mm:ss.fff} SHOW '{text}' at={Location.X},{Location.Y} visible={Visible}\n"); } catch { }
+            try { File.AppendAllText(Path.Combine(AppContext.BaseDirectory, "ime-debug.log"), $"{DateTime.Now:HH:mm:ss.fff} SHOW '{text}' at={Location.X},{Location.Y} visible={Visible} winVisible={IsWindowVisible(Handle)} alpha={_alpha} owner={GetWindow(Handle, 4).ToInt64():X} topmost={(GetWindowLong(Handle, -20) & 8) != 0}\n"); } catch { }
         }
 
         private Point CalculateTargetLocation()
@@ -99,7 +113,7 @@ namespace ImeIndicator
             {
                 IndicatorPositionMode.TopCenter => bounds.Top + 40,
                 IndicatorPositionMode.BottomCenter => bounds.Bottom - Height - 60,
-                _ => bounds.Top + (bounds.Height - Height) / 2
+                _ => bounds.Top + (bounds.Height - Height) / 2 - bounds.Height * _settings.VerticalOffsetPercent / 100
             };
             return new Point(x, y);
         }
@@ -118,7 +132,8 @@ namespace ImeIndicator
             var size = bmp.Size;
             var src = Point.Empty;
             var blend = new BLENDFUNCTION { SourceConstantAlpha = (byte)_alpha, AlphaFormat = 1 };
-            UpdateLayeredWindow(Handle, screenDc, ref dst, ref size, memDc, ref src, 0, ref blend, 2);
+            bool ok = UpdateLayeredWindow(Handle, screenDc, ref dst, ref size, memDc, ref src, 0, ref blend, 2);
+            if (!ok) Program.Log($"UpdateLayeredWindow FAILED err={Marshal.GetLastWin32Error()}");
             SelectObject(memDc, old);
             DeleteObject(hBmp);
             DeleteDC(memDc);
